@@ -740,9 +740,9 @@ void lynxld_main(uint64_t fdt, uint64_t self)
     dt_str(&w, "platform-name", IDENTITY_PLATFORM_NAME);
     dt_padded(&w, "serial-number", "CHEETAH0PIXEL7P", 32);
     dt_padded(&w, "mlb-serial-number", "CHEETAH0PIXEL7PMLB", 32);
-    dt_padded(&w, "model-number", "MQAC2", 32);
+    dt_padded(&w, "model-number", "Cheetah", 32);
     dt_padded(&w, "region-info", "LL/A", 32);
-    dt_padded(&w, "regulatory-model-number", "A1865", 32);
+    dt_padded(&w, "regulatory-model-number", "P7PRO", 32);
     dt_u32(&w, "#address-cells", 2);
     dt_u32(&w, "#size-cells", 2);
     dt_begin(&w, "chosen");
