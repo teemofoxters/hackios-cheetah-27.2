@@ -1,7 +1,13 @@
 /*
- * lynxld: bring the Pixel 7a touch screen up before the kernel starts, as proven by the v16-v20 probes
- * (probes/tpower.c, probes/tspi.c): rails through ACPM, the bus from the AoC, pins, CMU_PERIC1 USI0 clock, USI/SPI, reset released,
- * Goodix brl_dev_confirm. Everything is left ON for the kernel's lynx_touch driver.
+ * cheetahld (lynxld): bring the Pixel 7 Pro (cheetah, gs201) touch screen up before the kernel starts.
+ *
+ * From Google's gs201-cheetah-touch.dtsi:
+ *   - Controller: Synaptics S3908 ("synaptics,tcm-spi") on PERIC1 USI0 SPI (0x10D10000), SPI mode 0
+ *   - Power rails (S2MPG12 via ACPM): LDO25M = 1.8 V (vsel 44), LDO26M = 3.3 V (vsel 60)
+ *   - Bus mux from AoC: gph1-0 low
+ *   - Pins: CS = gpp20-3, RESET = gpp23-2 (active low, 20 ms pulse, 200 ms boot delay), IRQ = gpa7-0
+ *
+ * Everything is left ON for the kernel's cheetah/lynx touch driver.
  */
 #include <stdint.h>
 #include "log.h"
@@ -14,12 +20,12 @@ static uint32_t rd(uint64_t a) { return *(volatile uint32_t *)a; }
 static void wr(uint64_t a, uint32_t v) { *(volatile uint32_t *)a = v; __asm__ volatile("dsb sy" ::: "memory"); }
 static void rmw(uint64_t a, uint32_t clr, uint32_t set) { wr(a, (rd(a) & ~clr) | set); }
 
-#define GPH1   0x11840020ull
-#define GPP20  0x10C40000ull
-#define GPP23  0x10C40060ull
-#define CMU    0x10C00000ull
+#define GPH1       0x11840020ull
+#define GPP20      0x10C40000ull
+#define GPP23      0x10C40060ull
+#define CMU        0x10C00000ull
 #define SYSREG_USI 0x10C21000ull
-#define SPI    0x10D10000ull
+#define SPI        0x10D10000ull
 
 static struct acpm_cfg c;
 static struct acpm_trace t;
@@ -46,18 +52,41 @@ static int xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
     return got == len ? 0 : -1;
 }
 
-static int confirm(void)
+/*
+ * Probe Synaptics TCM SPI (S3908):
+ *   1. Read 4-byte TCM message header (expect 0xA5 marker from boot-up REPORT_IDENTIFY).
+ *   2. If not immediately 0xA5, issue CMD_IDENTIFY (0x02, 0x00, 0x00) and read back header.
+ */
+static int confirm_synaptics(void)
 {
-    uint8_t tx[24], rx[24];
-    tx[0] = 0xF0; tx[1] = 0; tx[2] = 1; tx[3] = 0; tx[4] = 0;
-    for (int i = 0; i < 8; i++) tx[5 + i] = 0xAA;
-    cs(1); wait_us(5); xfer(tx, rx, 13); wait_us(5); cs(0);
-    for (int i = 0; i < 24; i++) tx[i] = 0;
-    tx[0] = 0xF1; tx[1] = 0; tx[2] = 1; tx[3] = 0; tx[4] = 0; tx[5] = tx[6] = tx[7] = 0xFF;
-    cs(1); wait_us(5); int e = xfer(tx, rx, 16); wait_us(5); cs(0);
+    uint8_t tx[32], rx[32];
+
+    for (unsigned i = 0; i < sizeof(tx); i++) tx[i] = 0xff;
+    cs(1); wait_us(5);
+    int e = xfer(tx, rx, 16);
+    wait_us(5); cs(0);
+    if (!e && rx[0] == 0xa5) {
+        log_hex("touch: syna hdr", (uint64_t)rx[0] | ((uint64_t)rx[1] << 8) | ((uint64_t)rx[2] << 16) | ((uint64_t)rx[3] << 24));
+        return 1;
+    }
+
+    /* Send CMD_IDENTIFY (0x02, len_lo=0, len_hi=0) */
+    tx[0] = 0x02; tx[1] = 0x00; tx[2] = 0x00;
+    cs(1); wait_us(5);
+    e = xfer(tx, rx, 3);
+    wait_us(5); cs(0);
     if (e) return 0;
-    for (int i = 0; i < 8; i++) if (rx[8 + i] != 0xAA) return 0;
-    return 1;
+    wait_us(20000);
+
+    for (unsigned i = 0; i < sizeof(tx); i++) tx[i] = 0xff;
+    cs(1); wait_us(5);
+    e = xfer(tx, rx, 16);
+    wait_us(5); cs(0);
+    if (!e && rx[0] == 0xa5) {
+        log_hex("touch: syna id hdr", (uint64_t)rx[0] | ((uint64_t)rx[1] << 8) | ((uint64_t)rx[2] << 16) | ((uint64_t)rx[3] << 24));
+        return 1;
+    }
+    return 0;
 }
 
 /* returns 1 when the chip answered */
@@ -66,33 +95,38 @@ int lynx_touch_up(void)
     static struct acpm_chan h;
     acpm_cfg_init(&c);
     if (acpm_describe(&c, &h)) { log_hex("touch: acpm describe failed", h.why); return 0; }
-    if (rail(0x44, 0x80, 0x80)) { log_str("touch: LDO25M failed\n"); return 0; }
+    /* LDO25M: 1.8 V (group 4: 0.7 V + 44 * 25 mV = 1.8 V) */
+    if (rail(0x44, 44, 0x3f) || rail(0x44, 0x80, 0x80)) { log_str("touch: LDO25M failed\n"); return 0; }
     wait_us(3000);
-    if (rail(0x45, 48, 0x3f) || rail(0x45, 0xc0, 0xc0)) { log_str("touch: LDO26M failed\n"); return 0; }
+    /* LDO26M: 3.3 V on cheetah (group 5: 1.8 V + 60 * 25 mV = 3.3 V) */
+    if (rail(0x45, 60, 0x3f) || rail(0x45, 0xc0, 0xc0)) { log_str("touch: LDO26M failed\n"); return 0; }
     wait_us(15000);
     rmw(GPH1 + 4, 1u, 0); rmw(GPH1, 0xfu, 0x1u);                 /* bus to the AP */
     rmw(GPP20 + 4, 1u << 3, 1u << 3);
     rmw(GPP20, 0xffffu, 0x1333u);
     rmw(GPP20 + 8, 0xfu << 8, 0x1u << 8);
-    rmw(CMU + 0x620, 1u << 4, 0); rmw(CMU + 0x1808, 0xfu, 0);
+    /* gs201-cheetah-touch.dtsi: spi-max-frequency = 10 MHz; div=1 -> 24.576 / 2 / 2 = 6.144 MHz */
+    rmw(CMU + 0x620, 1u << 4, 0); rmw(CMU + 0x1808, 0xfu, 1);
     rmw(CMU + 0x2030, 0, 3u << 20); rmw(CMU + 0x2034, 0, 3u << 20); rmw(CMU + 0x2084, 0, 3u << 20);
     wait_us(100);
     rmw(SYSREG_USI, 0x7u, 0x2u);
     wr(SPI + 0xC4, 0);
     wr(SPI + 0x0C, 1u); wr(SPI + 0x10, 0); wr(SPI + 0x08, 0); wr(SPI + 0x20, 0);
     wr(SPI + 0x24, 0x1e); wr(SPI + 0x24, 0); wr(SPI + 0x28, 0); wr(SPI + 0x2C, 0); wr(SPI + 0x00, 0);
-    rmw(GPP23 + 4, 0, 1u << 2);                                   /* out of reset */
-    wait_us(4000);
+    /* Synaptics S3908 reset: active low 20 ms, then 200 ms boot delay (gs201-cheetah-touch.dtsi) */
+    rmw(GPP23, 0xfu << 8, 0x1u << 8);                            /* gpp23-2 output */
+    rmw(GPP23 + 4, 1u << 2, 0);
+    wait_us(20000);
+    rmw(GPP23 + 4, 0, 1u << 2);
+    wait_us(200000);
     for (int i = 0; i < 3; i++) {
-        if (confirm()) {
-            /* the confirm wrote the boot option: a reset pulse puts the chip back to its normal start (as the kernel's touch_reset) */
-            rmw(GPP23 + 4, 1u << 2, 0); wait_us(2000); rmw(GPP23 + 4, 0, 1u << 2); wait_us(100000);
-            log_str("touch: Goodix confirmed, reset, left on for the kernel\n");
+        if (confirm_synaptics()) {
+            log_str("touch: Synaptics TCM confirmed, left on for the kernel\n");
             return 1;
         }
-        wait_us(5000);
+        wait_us(20000);
     }
-    log_str("touch: Goodix did not answer\n");
+    log_str("touch: Synaptics TCM did not answer (rails/SPI left on for kernel retry)\n");
     return 0;
 }
 
@@ -110,8 +144,6 @@ static void cluster_fast(uint32_t dom, uint32_t want)
 void lynx_cpu_fast(void)
 {
     acpm_cfg_init(&c);
-    /* v16 ran all seven cores at their FDT max-freq and the SoC's own thermal trip reset the phone 40 s into the boot
-     * (bootreason reboot,thermal,tj). Nothing here throttles yet, so rows from the middle of Android's tables. */
     cluster_fast(4, 2048000u);
     cluster_fast(3, 1663000u);
     cluster_fast(2, 1197000u);

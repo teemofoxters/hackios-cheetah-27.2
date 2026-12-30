@@ -480,8 +480,8 @@ amp_setup(int chip)
 	amp_update(chip, L41_GPIO_PAD_CONTROL, L41_GPIO2_CTRL_MASK, L41_GPIO2_INT_PUSH_PULL_LOW << L41_GPIO2_CTRL_SHIFT);
 	amp_write(chip, L41_IRQ1_MASK1, L41_INT1_MASK_DEFAULT);
 
-	/* cs35l41_boost_config: 1000 nH -> LBST 0; 4 uF -> range 0; 3500 mA -> ((3500 - 1600) / 50) + 0x10 */
-	amp_update(chip, L41_BSTCVRT_COEFF, L41_BST_K1_MASK | L41_BST_K2_MASK, (0x24u << L41_BST_K1_SHIFT) | (0x24u << L41_BST_K2_SHIFT));
+	/* cs35l41_boost_config (cheetah gs201-cheetah-audio.dtsi): 1000 nH -> LBST 0; 30 uF -> range 1 (K1=0x32, K2=0x49); 3500 mA -> ((3500 - 1600) / 50) + 0x10 */
+	amp_update(chip, L41_BSTCVRT_COEFF, L41_BST_K1_MASK | L41_BST_K2_MASK, (0x32u << L41_BST_K1_SHIFT) | (0x49u << L41_BST_K2_SHIFT));
 	amp_update(chip, L41_BSTCVRT_SLOPE_LBST, L41_BST_SLOPE_MASK | L41_BST_LBST_VAL_MASK, 0x75u << L41_BST_SLOPE_SHIFT);
 	amp_update(chip, L41_BSTCVRT_PEAK_CUR, L41_BST_IPK_MASK, ((3500u - 1600u) / 50u + 0x10u) << L41_BST_IPK_SHIFT);
 	amp_update(chip, L41_PWR_CTRL2, L41_BST_EN_MASK, L41_BST_EN_DEFAULT << L41_BST_EN_SHIFT);

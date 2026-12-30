@@ -214,9 +214,9 @@ static void
 touch_reset(void)
 {
 	wr(peric1 + 0x60 + 0x04, rd(peric1 + 0x60 + 0x04) & ~(1u << 2));
-	sleep_ms(2);
+	sleep_ms(20);
 	wr(peric1 + 0x60 + 0x04, rd(peric1 + 0x60 + 0x04) | (1u << 2));
-	sleep_ms(100);
+	sleep_ms(200);
 }
 
 static bool
@@ -497,6 +497,251 @@ static void buttons_poll(void);
 static void buttons_init(void);
 static vm_offset_t alive_d;
 
+/* ---- Synaptics TCM SPI (S3908, Pixel 7 Pro / cheetah) ----------------------------------------------------------- */
+
+#define SYNA_MARKER             0xA5
+#define SYNA_CMD_IDENTIFY       0x02
+#define SYNA_CMD_ENABLE_REPORT  0x05
+#define SYNA_CMD_GET_APP_INFO   0x20
+#define SYNA_CMD_GET_TOUCH_CFG  0x25
+#define SYNA_CMD_SET_TOUCH_CFG  0x26
+#define SYNA_STATUS_OK          0x01
+#define SYNA_STATUS_CONTINUED   0x03
+#define SYNA_REPORT_IDENTIFY    0x10
+#define SYNA_REPORT_TOUCH       0x11
+
+static bool syna_active;
+static uint32_t syna_max_x = 1440, syna_max_y = 3120;
+
+static bool
+syna_read_msg(uint8_t *code_out, uint8_t *payload, uint32_t payload_cap, uint32_t *len_out)
+{
+	static uint8_t tx[264], rx[264];
+	static unsigned dbg_shown;
+	const uint32_t first_read = 64;
+	uint32_t len, got = 0;
+	uint8_t code;
+
+	/*
+	 * Synaptics TCM v1 SPI reads MUST drive 0xFF on MOSI (syna_tcm2_platform_spi.c: syna_spi_read).
+	 * Reading 64 bytes in a single transfer fetches [0xA5, code, len_lo, len_hi, payload[0..59]]
+	 * in one CS assertion without needing a continued-read for packets <= 60 bytes (IDENTIFY=24,
+	 * APP_INFO=50, REPORT_TOUCH<=50).
+	 */
+	memset(tx, 0xff, first_read);
+	if (!spi_transfer(tx, rx, first_read)) {
+		return false;
+	}
+	if (dbg_shown < 10) {
+		dbg_shown++;
+		tlog("cheetah_touch: rx[0..15]=%02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7],
+		    rx[8], rx[9], rx[10], rx[11], rx[12], rx[13], rx[14], rx[15]);
+	}
+	if (rx[0] != SYNA_MARKER) {
+		return false;
+	}
+	code = rx[1];
+	len = (uint32_t)rx[2] | ((uint32_t)rx[3] << 8);
+	if (code == 0x00 || code == 0xff) {
+		return false;
+	}
+	if (len > 0 && len < 4096) {
+		uint32_t in_first = first_read - 4;
+		uint32_t copy1 = len < in_first ? len : in_first;
+		if (payload && copy1 > 0) {
+			uint32_t n = copy1 > payload_cap ? payload_cap : copy1;
+			memcpy(payload, rx + 4, n);
+			got = n;
+		}
+		if (len > in_first) {
+			uint32_t rem = len - in_first;
+			uint32_t chunk = (2 + rem + 1) > 260 ? 260 : (2 + rem + 1);
+			sleep_us(100);
+			memset(tx, 0xff, chunk);
+			if (spi_transfer(tx, rx, chunk) && rx[0] == SYNA_MARKER && rx[1] == SYNA_STATUS_CONTINUED) {
+				uint32_t avail = chunk - 2;
+				uint32_t copy2 = rem < avail ? rem : avail;
+				if (payload && got < payload_cap) {
+					uint32_t n = copy2 > (payload_cap - got) ? (payload_cap - got) : copy2;
+					memcpy(payload + got, rx + 2, n);
+					got += n;
+				}
+			}
+		}
+	}
+	if (code_out) {
+		*code_out = code;
+	}
+	if (len_out) {
+		*len_out = got;
+	}
+	return true;
+}
+
+static bool
+syna_send_cmd(uint8_t cmd, const uint8_t *arg, uint16_t arg_len, uint8_t *resp, uint32_t resp_cap, uint32_t *resp_len)
+{
+	uint8_t tx[64];
+
+	if (3 + arg_len > sizeof(tx)) {
+		return false;
+	}
+	tx[0] = cmd;
+	tx[1] = (uint8_t)(arg_len & 0xff);
+	tx[2] = (uint8_t)(arg_len >> 8);
+	if (arg_len && arg) {
+		memcpy(tx + 3, arg, arg_len);
+	}
+	if (!spi_transfer(tx, NULL, 3 + arg_len)) {
+		return false;
+	}
+	for (int tries = 0; tries < 40; tries++) {
+		uint8_t code = 0;
+		uint32_t len = 0;
+		sleep_ms(5);
+		if (!syna_read_msg(&code, resp, resp_cap, &len)) {
+			continue;
+		}
+		if (code == SYNA_STATUS_OK) {
+			if (resp_len) {
+				*resp_len = len;
+			}
+			return true;
+		}
+		if (code < 0x10 && code != SYNA_STATUS_CONTINUED) {
+			tlog("cheetah_touch: cmd %#x returned status %#x\n", cmd, code);
+			return false;
+		}
+	}
+	return false;
+}
+
+static bool
+synaptics_probe(void)
+{
+	uint8_t buf[64];
+	uint32_t len = 0;
+	uint8_t code = 0;
+
+	/* Drain any boot-up REPORT_IDENTIFY */
+	for (int i = 0; i < 4; i++) {
+		if (syna_read_msg(&code, buf, sizeof(buf), &len) && code == SYNA_REPORT_IDENTIFY) {
+			tlog("cheetah_touch: boot identify len=%u ver=%u mode=%#x part=\"%.16s\"\n",
+			    len, buf[0], len > 1 ? buf[1] : 0, len >= 18 ? (const char *)(buf + 2) : "");
+			break;
+		}
+		sleep_ms(5);
+	}
+
+	if (!syna_send_cmd(SYNA_CMD_IDENTIFY, NULL, 0, buf, sizeof(buf), &len) || len < 4) {
+		return false;
+	}
+	tlog("cheetah_touch: Synaptics TCM identified (ver=%u mode=%#x len=%u part=\"%.16s\")\n",
+	    buf[0], buf[1], len, len >= 18 ? (const char *)(buf + 2) : "");
+
+	/* Query application info: max_x is at bytes 32..33, max_y at bytes 34..35 (struct tcm_application_info) */
+	if (syna_send_cmd(SYNA_CMD_GET_APP_INFO, NULL, 0, buf, sizeof(buf), &len) && len >= 36) {
+		uint16_t mx = (uint16_t)(buf[32] | ((uint16_t)buf[33] << 8));
+		uint16_t my = (uint16_t)(buf[34] | ((uint16_t)buf[35] << 8));
+		if (mx >= 720 && mx <= 4096 && my >= 1280 && my <= 8192) {
+			syna_max_x = mx;
+			syna_max_y = my;
+		}
+		tlog("cheetah_touch: app_info len=%u max_x=%u max_y=%u (raw %u x %u)\n", len, syna_max_x, syna_max_y, mx, my);
+	}
+
+	/* Configure fixed 5-byte-per-active-object touch report: [id:4 | class:4, x:16, y:16] */
+	static const uint8_t cfg[] = {
+		0x01,                   /* TOUCH_REPORT_FOREACH_ACTIVE_OBJECT */
+		0x06, 4,                /* TOUCH_REPORT_OBJECT_N_INDEX (4 bits) */
+		0x07, 4,                /* TOUCH_REPORT_OBJECT_N_CLASSIFICATION (4 bits) */
+		0x08, 16,               /* TOUCH_REPORT_OBJECT_N_X_POSITION (16 bits) */
+		0x09, 16,               /* TOUCH_REPORT_OBJECT_N_Y_POSITION (16 bits) */
+		0x03,                   /* TOUCH_REPORT_FOREACH_END */
+		0x00,                   /* TOUCH_REPORT_END */
+	};
+	if (!syna_send_cmd(SYNA_CMD_SET_TOUCH_CFG, cfg, sizeof(cfg), buf, sizeof(buf), &len)) {
+		tlog("cheetah_touch: warning: SET_TOUCH_REPORT_CONFIG (0x26) failed\n");
+	} else {
+		tlog("cheetah_touch: SET_TOUCH_REPORT_CONFIG (0x26) ok!\n");
+	}
+	uint8_t rep_id = SYNA_REPORT_TOUCH;
+	if (!syna_send_cmd(SYNA_CMD_ENABLE_REPORT, &rep_id, 1, buf, sizeof(buf), &len)) {
+		tlog("cheetah_touch: warning: ENABLE_REPORT(0x11) failed\n");
+	} else {
+		tlog("cheetah_touch: ENABLE_REPORT(0x11) ok!\n");
+	}
+	syna_active = true;
+	return true;
+}
+
+static void
+synaptics_poll(void)
+{
+	static uint8_t payload[256];
+	static unsigned shown, raw_shown;
+	uint8_t code = 0;
+	uint32_t len = 0;
+
+	seen.polls++;
+	if (!syna_read_msg(&code, payload, sizeof(payload), &len)) {
+		return;
+	}
+	if (code != SYNA_REPORT_TOUCH) {
+		return;
+	}
+	seen.reports++;
+	if (raw_shown < 5) {
+		raw_shown++;
+		tlog("cheetah_touch: report len=%u raw=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    len,
+		    len > 0 ? payload[0] : 0, len > 1 ? payload[1] : 0,
+		    len > 2 ? payload[2] : 0, len > 3 ? payload[3] : 0,
+		    len > 4 ? payload[4] : 0, len > 5 ? payload[5] : 0,
+		    len > 6 ? payload[6] : 0, len > 7 ? payload[7] : 0);
+	}
+	for (int i = 0; i < GOODIX_MAX_TOUCHES; i++) {
+		contact[i].seen = false;
+	}
+	uint32_t count = len / 5;
+	for (uint32_t i = 0; i < count; i++) {
+		const uint8_t *t = payload + 5 * i;
+		uint32_t id = t[0] & 0x0f;
+		uint32_t cls = t[0] >> 4;
+		uint32_t x = (uint32_t)t[1] | ((uint32_t)t[2] << 8);
+		uint32_t y = (uint32_t)t[3] | ((uint32_t)t[4] << 8);
+
+		if (id >= GOODIX_MAX_TOUCHES || cls == 0 || cls == 6) {
+			continue;
+		}
+		if (shown < 40) {
+			shown++;
+			tlog("cheetah_touch: finger %u cls=%u at %u, %u (of %u x %u)\n", id, cls, x, y, syna_max_x, syna_max_y);
+		}
+		seen.touches++;
+		seen.last_x = x;
+		seen.last_y = y;
+		x = x >= syna_max_x ? 65535 : x * 65535 / syna_max_x;
+		y = y >= syna_max_y ? 65535 : y * 65535 / syna_max_y;
+		contact[id].seen = true;
+		if (!contact[id].down) {
+			hakios_touch_post(HAKIOS_TOUCH_DOWN, id, x, y);
+		} else if (contact[id].x != x || contact[id].y != y) {
+			hakios_touch_post(HAKIOS_TOUCH_MOVE, id, x, y);
+		}
+		contact[id].down = true;
+		contact[id].x = x;
+		contact[id].y = y;
+	}
+	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
+		if (contact[id].down && !contact[id].seen) {
+			contact[id].down = false;
+			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
+		}
+	}
+}
+
 static void
 lynx_touch_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -532,17 +777,23 @@ lynx_touch_thread(__unused void *parameter, __unused wait_result_t result)
 	if (poll_us < 1000 || poll_us > 100000) {
 		poll_us = 8000;
 	}
-	for (int attempt = 0; attempt < 3 && !goodix_probe(); attempt++) {
+	for (int attempt = 0; attempt < 3 && !synaptics_probe(); attempt++) {
 		touch_reset();
 	}
-	if (touch_address == 0) {
-		tlog("lynx_touch: no Goodix touch screen (did the loader bring it up?); buttons only\n");
+	if (!syna_active) {
+		for (int attempt = 0; attempt < 2 && !goodix_probe(); attempt++) {
+			touch_reset();
+		}
+	}
+	if (!syna_active && touch_address == 0) {
+		tlog("lynx_touch: no Synaptics/Goodix touch screen (did the loader bring it up?); buttons only\n");
 		for (;;) {
 			buttons_poll();
 			sleep_us(poll_us);
 		}
 	}
-	tlog("lynx_touch: touch screen ready, the interrupt line looked at every %u us\n", poll_us);
+	tlog("lynx_touch: %s touch screen ready, the interrupt line looked at every %u us\n",
+	    syna_active ? "Synaptics TCM (cheetah)" : "Goodix (lynx)", poll_us);
 	for (;;) {
 		uint32_t step_us = poll_us;
 
@@ -553,7 +804,11 @@ lynx_touch_thread(__unused void *parameter, __unused wait_result_t result)
 			if (lynx_dvfs_touch_boost != NULL) {
 				lynx_dvfs_touch_boost();
 			}
-			goodix_poll();
+			if (syna_active) {
+				synaptics_poll();
+			} else {
+				goodix_poll();
+			}
 		} else {
 			if (quiet_ms < 2000) {
 				quiet_ms += poll_us / 1000;
@@ -562,7 +817,11 @@ lynx_touch_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			if (++idle >= (quiet_ms >= 2000 ? 10u : (16000u / poll_us))) {
 				idle = 0;
-				goodix_poll();
+				if (syna_active) {
+					synaptics_poll();
+				} else {
+					goodix_poll();
+				}
 			}
 		}
 		log_ms += step_us / 1000;

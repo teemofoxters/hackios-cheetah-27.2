@@ -17,7 +17,7 @@
 #define ACPM_ELEM_UNIT    1u
 #define ACPM_ELEM_UNIT_VERIFIED 1u
 #define ACPM_IPC_PROTOCOL_SEQ_NUM 16u
-/* rails: LDO25M (TSP DVDD, 1.6-1.95 V, group 4: 0.7 V + 25 mV) and LDO26M (TS AVDD, 3.0 V, group 5: 1.8 V + 25 mV) */
+/* rails: LDO25M (TSP DVDD, 1.8 V, group 4: 0.7 V + 25 mV -> vsel=44) and LDO26M (TS AVDD, 3.3 V on cheetah / 3.0 V on lynx, group 5: 1.8 V + 25 mV -> vsel=60 / 48) */
 #define ACPM_RAIL0_REG 0x44u
 #define ACPM_RAIL0_VSEL_KNOWN 1u
 #define ACPM_RAIL0_VSEL_MIN 36u
@@ -25,7 +25,7 @@
 #define ACPM_RAIL1_REG 0x45u
 #define ACPM_RAIL1_VSEL_KNOWN 1u
 #define ACPM_RAIL1_VSEL_MIN 48u
-#define ACPM_RAIL1_VSEL_MAX 48u
+#define ACPM_RAIL1_VSEL_MAX 60u
 /* DVFS (exynos-dm acpm-ipc-channel 1; exynos-acme domain@2 = CPUCL2 cal-id idx 4, X1 cores 6-7): FDT min/resume/max only */
 #define ACPM_DVFS_CH 1u
 #define ACPM_DVFS_N 3

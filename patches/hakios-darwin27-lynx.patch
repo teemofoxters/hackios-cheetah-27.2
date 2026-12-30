@@ -905,8 +905,8 @@ index 1ff55cd..ca96406 100644
  		mode = 0;
  	}
  	mode = mode > 2 ? 2 : mode;
-+	if (board != NULL && strcmp(board->name, "lynx") == 0 && mode >= 1 && profile.backend != BL_DCS) {
-+		/* Pixel 7a (gs201 DSIM0 @ 0x1c2c0000, Samsung s6e3fc5 OLED, 12-bit MSB-first DBV via DCS 0x51) */
++	if (board != NULL && (strcmp(board->name, "lynx") == 0 || strcmp(board->name, "cheetah") == 0) && mode >= 1 && profile.backend != BL_DCS) {
++		/* Pixel 7a/7 Pro (gs201 DSIM0 @ 0x1c2c0000, Samsung s6e3fc5/s6e3hc4 OLED, 12-bit MSB-first DBV via DCS 0x51) */
 +		profile.backend = BL_DCS;
 +		profile.dsi = 0x1c2c0000u;
 +		profile.raw_min = 20;
@@ -924,7 +924,7 @@ index 1ff55cd..ca96406 100644
  	 * not dark: dark is the display off); one byte holds no more than 255.
  	 */
 -	if (profile.backend == BL_DCS && (profile.dsi == 0 || profile.dispcc == 0 || profile.gcc == 0 ||
-+	bool is_lynx_dsim = (strcmp(profile.board, "lynx") == 0 && profile.dsi == 0x1c2c0000u);
++	bool is_lynx_dsim = ((strcmp(profile.board, "lynx") == 0 || strcmp(profile.board, "cheetah") == 0) && profile.dsi == 0x1c2c0000u);
 +	if (profile.backend == BL_DCS && (profile.dsi == 0 || (!is_lynx_dsim && (profile.dispcc == 0 || profile.gcc == 0)) ||
  	    profile.raw_min == 0 || profile.raw_max <= profile.raw_min || (profile.bytes != 1 && profile.bytes != 2) ||
  	    (profile.bytes == 1 && profile.raw_max > 0xff))) {
@@ -1001,7 +1001,7 @@ index 1ff55cd..ca96406 100644
  {
  	uint32_t version, control;
  
-+	if (strcmp(profile.board, "lynx") == 0 && profile.dsi == 0x1c2c0000u) {
++	if ((strcmp(profile.board, "lynx") == 0 || strcmp(profile.board, "cheetah") == 0) && profile.dsi == 0x1c2c0000u) {
 +		dsi = ml_io_map(profile.dsi, 0x1000);
 +		if (dsi == 0) {
 +			return false;

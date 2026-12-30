@@ -25,14 +25,24 @@
 #define LOADER_OFF       0x10000ull
 #define PAYLOAD_OFF      0x200000ull
 #define KVB              0xfffffff004000000ull
-#define PHYS_BASE        0x880000000ull     /* DRAM bank 2: no static reservations in the lynx FDT */
-#define WIN_SIZE         0x170000000ull     /* banks 2-4 (0x880000000-0xa00000000, no reservations), minus the framebuffer */
+#define PHYS_BASE        0x880000000ull     /* DRAM bank 2: no static reservations in gs201 FDT */
+#define WIN_SIZE_DEFAULT 0x170000000ull     /* fallback 5.75 GiB; expanded dynamically up to ~9.75 GiB on 12 GB cheetah */
+#define WIN_SIZE_MAX     0x190000000ull     /* cap at 6.25 GiB: leaves >1.2 GiB KVA for kmem_data_shared (Mali GPU BOs) + >2 GiB free RAM */
 #define RESIDENT_OFF     0x08000000ull      /* the system image (md0), as upstream RESIDENT_RD_OFFSET */
-#define FB_PA            0xfac00000ull      /* the panel's own scanout buffer (DPP0 DMA +0x40), live once DECON0's trigger is unmasked */
-#define FB_W 1080u
-#define FB_H 2400u
+#define DPP0_DMA         0x1c0b0000ull      /* gs201 drmdpp0 DPU_DMA: +0x20 IMG_SIZE, +0x24 SRC_SIZE, +0x40 BASE_ADDR */
+#define FB_PA_DEFAULT    0xfac00000ull      /* fallback scanout buffer if DPP0 DMA read is out of range */
+#define FB_W_DEFAULT     1440u              /* Pixel 7 Pro (cheetah) native Samsung S6E3HC4 width */
+#define FB_H_DEFAULT     3120u              /* Pixel 7 Pro (cheetah) native Samsung S6E3HC4 height */
 #define DECON0           0x1c240000ull
-#define FB_STRIDE (FB_W * 4u)
+static uint64_t g_win_size = WIN_SIZE_DEFAULT;
+static uint64_t g_fb_pa = FB_PA_DEFAULT;
+static uint32_t g_fb_w = FB_W_DEFAULT;
+static uint32_t g_fb_h = FB_H_DEFAULT;
+#define WIN_SIZE         g_win_size
+#define FB_PA            g_fb_pa
+#define FB_W             g_fb_w
+#define FB_H             g_fb_h
+#define FB_STRIDE        (FB_W * 4u)
 #define POOL_PA  0xf8cdc000ull
 #define POOL_LEN 0x8000u
 #define HDR_PA   (POOL_PA + 0x4000u)
@@ -491,12 +501,141 @@ static int fdt_mac(uint64_t fdt, const char *property, uint8_t out[6])
     return 0;
 }
 
+static uint64_t be64(const uint8_t *p) { return ((uint64_t)be32(p) << 32) | be32(p + 4); }
+
+static int name_starts(const uint8_t *a, uint32_t room, const char *prefix)
+{
+    while (*prefix) {
+        if (!room || *a++ != (uint8_t)*prefix++) return 0;
+        room--;
+    }
+    return 1;
+}
+
+/*
+ * Detect the contiguous high DRAM window starting at PHYS_BASE (0x880000000) from the bootloader's FDT /memory nodes.
+ * Respects root #address-cells (2) and #size-cells (1 on gs201 -> 12-byte tuples, or 2 -> 16-byte tuples).
+ * On 12 GB Pixel 7 Pro (cheetah), high DRAM spans up to 0xb00000000 (10 GiB vs 6 GiB on 8 GB lynx).
+ */
+static void detect_high_dram(uint64_t fdt)
+{
+    const uint8_t *d = (const uint8_t *)(uintptr_t)fdt;
+    uint32_t total, at, strings, depth = 0, in_mem = 0;
+    uint32_t acells = 2, scells = 1;
+    uint64_t hi_end = PHYS_BASE;
+
+    if (fdt == 0 || (fdt & 3) || be32(d) != 0xd00dfeedu) return;
+    total = be32(d + 4); at = be32(d + 8); strings = be32(d + 12);
+    if (total < 40 || total > 0x400000 || at >= total || strings >= total) return;
+
+    /* Pass 0: read root #address-cells and #size-cells */
+    while (at + 4 <= total) {
+        uint32_t token = be32(d + at);
+        at += 4;
+        if (token == 1) {
+            depth++;
+            while (at < total && d[at]) at++;
+            if (at == total) break;
+            at = (at + 4) & ~3u;
+        } else if (token == 2) {
+            if (depth-- == 0) break;
+        } else if (token == 3) {
+            if (total - at < 8) break;
+            uint32_t length = be32(d + at), offset = be32(d + at + 4);
+            if (length > total - at - 8 || offset >= total - strings) break;
+            uint32_t name = strings + offset;
+            const uint8_t *v = d + at + 8;
+            if (depth == 1 && length == 4) {
+                if (name_is(d + name, total - name, "#address-cells")) acells = be32(v);
+                else if (name_is(d + name, total - name, "#size-cells")) scells = be32(v);
+            }
+            at = (at + 8 + length + 3) & ~3u;
+        } else if (token != 4) {
+            break;
+        }
+    }
+    if (acells < 1 || acells > 2 || scells < 1 || scells > 2) { acells = 2; scells = 1; }
+    uint32_t stride = (acells + scells) * 4u;
+
+    /* Multiple passes allow merging non-sorted adjacent /memory banks starting from PHYS_BASE */
+    for (int pass = 0; pass < 8; pass++) {
+        uint64_t prev_end = hi_end;
+        at = be32(d + 8); depth = 0; in_mem = 0;
+        while (at + 4 <= total) {
+            uint32_t token = be32(d + at);
+            at += 4;
+            if (token == 1) {
+                const uint8_t *name = d + at;
+                depth++;
+                if (depth == 2) in_mem = name_starts(name, total - at, "memory");
+                while (at < total && d[at]) at++;
+                if (at == total) break;
+                at = (at + 4) & ~3u;
+            } else if (token == 2) {
+                if (depth == 2) in_mem = 0;
+                if (depth-- == 0) break;
+            } else if (token == 3) {
+                if (total - at < 8) break;
+                uint32_t length = be32(d + at), offset = be32(d + at + 4);
+                if (length > total - at - 8 || offset >= total - strings) break;
+                uint32_t name = strings + offset;
+                const uint8_t *v = d + at + 8;
+                if (depth == 2 && in_mem && name_is(d + name, total - name, "reg") && (length % stride) == 0) {
+                    for (uint32_t o = 0; o < length; o += stride) {
+                        uint64_t b = (acells == 2) ? be64(v + o) : (uint64_t)be32(v + o);
+                        uint64_t s = (scells == 2) ? be64(v + o + acells * 4u) : (uint64_t)be32(v + o + acells * 4u);
+                        if (b <= hi_end && b + s > hi_end) hi_end = b + s;
+                    }
+                }
+                at = (at + 8 + length + 3) & ~3u;
+            } else if (token != 4) {
+                break;
+            }
+        }
+        if (hi_end == prev_end) break;
+    }
+
+    if (hi_end > PHYS_BASE + WIN_SIZE_DEFAULT + 0x10000000ull) {
+        uint64_t avail = hi_end - PHYS_BASE - 0x10000000ull; /* keep 256 MiB safety margin at top */
+        if (avail > WIN_SIZE_MAX) avail = WIN_SIZE_MAX;
+        g_win_size = avail & ~0x1fffffull; /* 2 MiB aligned */
+    }
+}
+
+/*
+ * Read the live bootloader framebuffer address and dimensions directly from gs201 DPP0 DMA (0x1C0B0000).
+ * Falls back to cheetah's native 1440x3120 @ 0xfac00000 if registers look uninitialized.
+ */
+static void detect_framebuffer(void)
+{
+    uint32_t dma_pa = rd32(DPP0_DMA + 0x40);
+    uint32_t img_sz = rd32(DPP0_DMA + 0x20);
+    uint32_t src_sz = rd32(DPP0_DMA + 0x24);
+    uint32_t w = src_sz & 0x3fffu, h = (src_sz >> 16) & 0x3fffu;
+    if (w < 720 || w > 1600 || h < 1280 || h > 3400) {
+        w = img_sz & 0x3fffu;
+        h = (img_sz >> 16) & 0x3fffu;
+    }
+    if (dma_pa >= 0x80000000u && dma_pa <= 0xffe00000u && (dma_pa & 0xfffu) == 0) {
+        g_fb_pa = (uint64_t)dma_pa;
+    }
+    if (w >= 720 && w <= 1600 && h >= 1280 && h <= 3400) {
+        g_fb_w = w;
+        g_fb_h = h;
+    }
+    log_hex("dpp0_pa", dma_pa); log_hex("dpp0_img", img_sz); log_hex("dpp0_src", src_sz);
+    log_hex("fb_pa", g_fb_pa); log_hex("fb_w", g_fb_w); log_hex("fb_h", g_fb_h);
+}
+
 void lynxld_main(uint64_t fdt, uint64_t self)
 {
     uint64_t base = self - LOADER_OFF, mpidr, cntfrq;
     log_init();
-    log_str("LYNXLD v21\n");
+    log_str("CHEETAHLD v21 (Pixel 7 Pro / gs201)\n");
     log_hex("fdt", fdt); log_hex("imgbase", base);
+    detect_high_dram(fdt);
+    detect_framebuffer();
+    log_hex("win_size", g_win_size);
     log_flush();
 
     /* -- payload -- */
@@ -522,6 +661,9 @@ void lynxld_main(uint64_t fdt, uint64_t self)
     if (rd32(sys_pa + 32) != 0x4253584eu) { fail("system image: no APFS NXSB"); usbgadget_stop(); return; }
     log_hex("system_pa", sys_pa); log_hex("system_len", sys_len); log_flush();
     send("SYSTEM OK\r\n", 11);
+    panel_value("CHEETAH WIN_SIZE ", (uint32_t)(g_win_size >> 20));
+    panel_value("CHEETAH FB_W ", g_fb_w);
+    panel_value("CHEETAH FB_H ", g_fb_h);
 
     /* -- layout -- */
     uint64_t slide = PHYS_BASE - KVB;               /* pa = va + slide */
@@ -589,15 +731,15 @@ void lynxld_main(uint64_t fdt, uint64_t self)
     if (fdt_mac(fdt, "bt_addr", mac)) for (int i = 0; i < 6; i++) bt[i] = mac[i];
     log_hex("wifi_mac", (uint64_t)wifi[0] << 40 | (uint64_t)wifi[1] << 32 | (uint64_t)wifi[2] << 24 | wifi[3] << 16 | wifi[4] << 8 | wifi[5]);
     log_hex("bt_mac", (uint64_t)bt[0] << 40 | (uint64_t)bt[1] << 32 | (uint64_t)bt[2] << 24 | bt[3] << 16 | bt[4] << 8 | bt[5]);
-    static const uint8_t hash[48] = { 'l', 'y', 'n', 'x' }, behavior[16] = { 0 };
+    static const uint8_t hash[48] = { 'c', 'h', 'e', 'e', 't', 'a', 'h' }, behavior[16] = { 0 };
     uint8_t nvram[NVRAM_BANK_SIZE];
     build_nvram_image(nvram);
 
     dt_begin(&w, "device-tree");
     dt_identity(&w, identity_root, sizeof(identity_root) / sizeof(identity_root[0]), identity_root_data);
     dt_str(&w, "platform-name", IDENTITY_PLATFORM_NAME);
-    dt_padded(&w, "serial-number", "LYNX00PIXEL7A", 32);
-    dt_padded(&w, "mlb-serial-number", "LYNX00PIXEL7AMLB00", 32);
+    dt_padded(&w, "serial-number", "CHEETAH0PIXEL7P", 32);
+    dt_padded(&w, "mlb-serial-number", "CHEETAH0PIXEL7PMLB", 32);
     dt_padded(&w, "model-number", "MQAC2", 32);
     dt_padded(&w, "region-info", "LL/A", 32);
     dt_padded(&w, "regulatory-model-number", "A1865", 32);
@@ -615,8 +757,8 @@ void lynxld_main(uint64_t fdt, uint64_t self)
     }
     dt_u32(&w, "display-rotation", 0);
     dt_str(&w, "psci-method", "smc");
-    dt_str(&w, "darwin-board", "lynx");
-    dt_u64(&w, "unique-chip-id", 0x00004c594e580001ull);
+    dt_str(&w, "darwin-board", "cheetah");
+    dt_u64(&w, "unique-chip-id", 0x0000434845450001ull);
     dt_u32(&w, "chip-id", 0x8015);
     dt_u32(&w, "board-id", 0x06);
     dt_prop(&w, "mac-address-wifi0", wifi, 6);

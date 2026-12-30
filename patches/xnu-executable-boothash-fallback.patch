@@ -1,0 +1,22 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index beb794d..651610f 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7721,8 +7721,15 @@ exec_add_apple_strings(struct image_params *imgp,
+ 			goto bad;
+ 		}
+ 		imgp->ip_applec++;
+-
+-		/* hash together cd-hash and boot-session-uuid */
++	} else {
++		bzero(cdhash, sizeof(cdhash));
++		if (imgp->ip_vattr != NULL) {
++			uint64_t fid = imgp->ip_vattr->va_fileid;
++			bcopy(&fid, cdhash, sizeof(fid));
++		}
++	}
++	{
++		/* hash together cd-hash (or fileid fallback) and boot-session-uuid */
+ 		uint8_t sha_digest[SHA256_DIGEST_LENGTH];
+ 		SHA256_CTX sha_ctx;
+ 		SHA256_Init(&sha_ctx);

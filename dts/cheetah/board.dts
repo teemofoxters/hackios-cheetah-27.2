@@ -1,0 +1,15 @@
+/dts-v1/;
+
+// Google Pixel 7 Pro (cheetah, Tensor G2 / gs201).
+/ {
+	name = "cheetah";
+	description = "Google Pixel 7 Pro";
+	soc = "gs201";
+	features = <>;
+
+	// Hardware OLED backlight via Exynos GS201 DSIM0 (0x1c2c0000, Samsung S6E3HC4, DCS 0x51),
+	// with software fallback on DECON0 framebuffer (1440x3120 or 1080x2340).
+	backlight {
+		type = "soft";
+	};
+};

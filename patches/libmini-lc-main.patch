@@ -1,0 +1,50 @@
+diff --git a/lib/libmini/mini.c b/lib/libmini/mini.c
+index a45f0ae6..74b71554 100644
+--- a/lib/libmini/mini.c
++++ b/lib/libmini/mini.c
+@@ -9,12 +9,20 @@ char **environ;
+ #define SC(n, a, b, c, d, e, f) mini_syscall((n), (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f))
+ 
+ void
+-__mini_start(long *sp)
+-{
+-	int argc = (int)sp[0];
+-	char **argv = (char **)(sp + 1);
+-
+-	environ = argv + argc + 1;
++__mini_start(long reg_argc, char **reg_argv, char **reg_envp, long *sp)
++{
++	int argc;
++	char **argv;
++
++	if (reg_argc > 0 && reg_argc < 1024 && reg_argv != NULL) {
++		argc = (int)reg_argc;
++		argv = reg_argv;
++		environ = reg_envp;
++	} else {
++		argc = (int)sp[0];
++		argv = (char **)(sp + 1);
++		environ = argv + argc + 1;
++	}
+ 	_exit(main(argc, argv, environ));
+ }
+ 
+diff --git a/lib/libmini/start.S b/lib/libmini/start.S
+index da1ad17e..56b45651 100644
+--- a/lib/libmini/start.S
++++ b/lib/libmini/start.S
+@@ -7,11 +7,11 @@
+ 	.text
+ 	.align 2
+ 
+-/* The kernel enters here with sp pointing at argc, argv[], NULL, envp[], NULL. */
++/* Kernel LC_UNIXTHREAD enters with sp -> argc, argv[]; dyld LC_MAIN (ld64.lld) enters with x0=argc, x1=argv, x2=envp. */
+ 	.globl _start
+ _start:
+-	mov	x0, sp
+-	and	sp, x0, #0xfffffffffffffff0
++	mov	x3, sp
++	and	sp, x3, #0xfffffffffffffff0
+ 	mov	x29, #0
+ 	mov	x30, #0
+ 	bl	___mini_start
